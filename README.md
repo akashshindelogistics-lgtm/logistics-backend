@@ -336,6 +336,7 @@ All routes are served under the `/api` prefix.
 | GET | `/api/trips/{id}` | One trip and its ordered stops; also takes a standalone dispatch's id for its one-stop trip |
 | GET | `/api/dispatches` | List dispatch orders |
 | PUT | `/api/dispatches/{id}/status` | Advance a dispatch's lifecycle status |
+| PUT | `/api/dispatches/{id}/line-items` | Change a dispatch's stock lines before it is loaded (old quantities go back to stock, new ones are drawn) |
 | GET | `/api/dispatches/{id}/challan.pdf` | Printable delivery challan / lorry receipt (LR, bilty) as an A4 PDF, see [docs/delivery-challan.md](docs/delivery-challan.md) |
 | GET | `/api/dispatches/{id}/summary` | AI-generated summary of a dispatch |
 | GET | `/api/dispatches/{id}/notifications` | Customer, driver and org-admin notifications recorded for a dispatch |

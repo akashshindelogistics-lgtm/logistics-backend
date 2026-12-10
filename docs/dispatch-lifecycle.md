@@ -97,6 +97,7 @@ quantity back into the org's stock, alongside recording the status change:
 | Method | Path | Description |
 |---|---|---|
 | PUT | `/api/dispatches/{id}/status` | Move a dispatch to the next status; `400` on an illegal transition or a `DELIVERED` request missing `proof_of_delivery` |
+| PUT | `/api/dispatches/{id}/line-items` | Replace the stock lines of a dispatch that isn't loaded yet; see **Editing line items** below |
 
 `UpdateDispatchStatusPayload` carries an optional `proof_of_delivery:
 { receiver_name, signature_or_photo_url }` — required when `status` is
@@ -149,3 +150,27 @@ carries a list of line items instead of a single `stock_description` +
   capture a proof of delivery.
 - **Driver / vehicle-availability checks** before a dispatch can be
   created — separate `[#B]` todo items.
+
+## Editing line items
+
+`PUT /api/dispatches/{id}/line-items` with `{ "line_items": [{ "stock_description", "requested_quantity" }] }`
+replaces the whole list. It is allowed while the dispatch is
+`AWAITING_VEHICLE`, `PENDING` or `CONFIRMED`; from `LOADED` on, the goods are
+on the truck and the call returns `400`. Same roles as creating a dispatch.
+
+In one transaction (`Organization::edit_dispatch_line_items`):
+
+- each current line goes back into a godown that holds that stock (the
+  first godown if none does), and counts as available for the new lines;
+- the new lines are validated and drawn down exactly like a new dispatch
+  (same rules: at least one line, no duplicates, quantities above zero,
+  enough stock across the org's godowns);
+- the new load must fit the assigned vehicle's capacity, or the hired
+  truck's once one is assigned; a hire still awaiting its truck gets its
+  `required_volume` updated;
+- the vehicle, status and status history stay as they were. No
+  notification is sent.
+
+A stop on a multi-stop trip can't be edited yet, because its truck is
+shared with the other stops.
+

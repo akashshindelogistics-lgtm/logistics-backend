@@ -355,6 +355,140 @@ impl Organization {
         Ok(dispatch_order)
     }
 
+    /// Replace the stock lines of a dispatch that hasn't been loaded yet
+    /// (`AWAITING_VEHICLE`, `PENDING` or `CONFIRMED`). In one transaction the
+    /// current lines go back into stock and the new ones are drawn down, so
+    /// the godowns end up as if the dispatch had been created with the new
+    /// lines. The new load must still fit the assigned vehicle (own, or a
+    /// hired truck once assigned). The vehicle, status and history are kept.
+    /// On an `Err` nothing is saved and `dispatch` is untouched.
+    pub fn edit_dispatch_line_items(
+        &self,
+        dispatch: &mut DispatchOrder,
+        line_items: &[DispatchLineItemInput],
+    ) -> Result<(), Box<dyn Error>> {
+        if dispatch.org_id != self.id {
+            return Err("Dispatch not found in this organization".into());
+        }
+        if !matches!(
+            dispatch.status,
+            DispatchStatus::AwaitingVehicle | DispatchStatus::Pending | DispatchStatus::Confirmed
+        ) {
+            return Err(format!(
+                "Line items can only be changed before the dispatch is loaded; it is {}",
+                dispatch.status
+            )
+            .into());
+        }
+        // shortcut: a trip stop shares its truck with the other stops, so its edit would need a
+        // trip-wide capacity check; refused until someone asks to edit trip stops.
+        if dispatch.trip_id.is_some() {
+            return Err(
+                "This dispatch is a stop on a multi-stop trip; its line items can't be changed"
+                    .into(),
+            );
+        }
+
+        let godowns = Godown::list_by_org(self.id)?;
+        let mut remaining = Self::stock_snapshot(&godowns);
+        // Each current line goes back to a godown that holds that stock, else
+        // the first godown, and counts as available for the new lines.
+        let mut credits = Vec::with_capacity(dispatch.line_items.len());
+        for item in &dispatch.line_items {
+            let target = godowns
+                .iter()
+                .find(|g| {
+                    g.stock
+                        .iter()
+                        .any(|s| s.description == item.stock_description)
+                })
+                .or(godowns.first())
+                .ok_or("the organization has no godown to put the current stock back into")?
+                .id;
+            *remaining
+                .entry((target, item.stock_description.clone()))
+                .or_insert(0) += item.quantity;
+            credits.push((target, item.clone()));
+        }
+        let (plans, required_volume) =
+            self.plan_stock_draw(&godowns, &mut remaining, line_items)?;
+
+        let mut conn = DbConnection::from_env().get_connection()?;
+        Self::prepare_dispatch_tables(&mut conn, dispatch.hire_id.is_some())?;
+        let capacity: Option<i64> = match (dispatch.hire_id, &dispatch.vehicle_registration_number)
+        {
+            // NULL until the vendor's truck is assigned.
+            (Some(hire_id), _) => conn
+                .exec_first::<Option<i64>, _, _>(
+                    "SELECT capacity FROM VehicleHires WHERE id = :id",
+                    params! { "id" => hire_id.to_string() },
+                )?
+                .flatten(),
+            (None, Some(reg)) => conn.exec_first(
+                "SELECT capacity FROM Vehicle WHERE registration_number = :reg AND org_id = :org_id",
+                params! { "reg" => reg, "org_id" => self.id.to_string() },
+            )?,
+            (None, None) => None,
+        };
+        if let Some(capacity) = capacity
+            && required_volume > capacity
+        {
+            return Err(format!(
+                "The new load needs capacity {required_volume} but vehicle {} holds {capacity}; \
+                 reduce the quantities, or cancel this dispatch and create a new one",
+                dispatch.vehicle_label()
+            )
+            .into());
+        }
+
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        // Lock the row and re-check its status and lines, so a dispatch loaded
+        // or edited by another request meanwhile isn't edited (or its stock
+        // credited back twice).
+        let status: Option<String> = tx.exec_first(
+            "SELECT status FROM Dispatches WHERE id = :id FOR UPDATE",
+            params! { "id" => dispatch.id.to_string() },
+        )?;
+        let mut saved_lines: Vec<(String, i64)> = tx.exec(
+            "SELECT stock_description, quantity FROM DispatchLineItems WHERE dispatch_id = :id",
+            params! { "id" => dispatch.id.to_string() },
+        )?;
+        saved_lines.sort();
+        let mut loaded_lines: Vec<(String, i64)> = dispatch
+            .line_items
+            .iter()
+            .map(|li| (li.stock_description.clone(), li.quantity))
+            .collect();
+        loaded_lines.sort();
+        if status.as_deref() != Some(dispatch.status.as_str()) || saved_lines != loaded_lines {
+            return Err(
+                "The dispatch was changed by another request; reload it and try again".into(),
+            );
+        }
+        let mut drawn = Vec::new();
+        for (godown_id, item) in &credits {
+            crate::logistics::dispatch::dispatch::credit_line_item(&mut tx, *godown_id, item)?;
+            drawn.push((*godown_id, item.stock_description.clone()));
+        }
+        let new_items = Self::draw_down_plans(&mut tx, plans, &mut drawn)?;
+        tx.exec_drop(
+            "DELETE FROM DispatchLineItems WHERE dispatch_id = :id",
+            params! { "id" => dispatch.id.to_string() },
+        )?;
+        crate::logistics::dispatch::dispatch::insert_line_items(&mut tx, dispatch.id, &new_items)?;
+        if let Some(hire_id) = dispatch.hire_id {
+            tx.exec_drop(
+                "UPDATE VehicleHires SET required_volume = :v WHERE id = :id",
+                params! { "v" => required_volume, "id" => hire_id.to_string() },
+            )?;
+        }
+        tx.commit()?;
+
+        dispatch.line_items = new_items;
+        Self::after_dispatch_commit(&drawn, std::slice::from_ref(dispatch), &[]);
+        Ok(())
+    }
+
     /// Create every table a dispatch writes to, ahead of its transaction.
     fn prepare_dispatch_tables(
         conn: &mut mysql::PooledConn,
@@ -1808,6 +1942,171 @@ mod tests {
             row.is_none(),
             "Organization record should be deleted from database"
         );
+    }
+
+    // ── Editing a dispatch's line items ─────────────────────────────────────
+
+    /// An org with one truck of `capacity` (active driver), a godown holding
+    /// 100 "Blocks 100" (12 L) and 50 "Blocks 125" (15 L), and a located
+    /// customer.
+    fn edit_ready_org(capacity: i64) -> (Organization, Godown, Customer) {
+        let mut org = Organization::create_organization("Edit Logistics", "Supa").expect("org");
+        org.update_location(18.95, 74.53, Some("Supa"))
+            .expect("org loc");
+        let godown = Godown::create(org.id, "Factory yard", "Supa", None).expect("godown");
+        Stock::new(12, 100, "Blocks 100")
+            .add_to_godown(godown.id)
+            .expect("stock 100");
+        Stock::new(15, 50, "Blocks 125")
+            .add_to_godown(godown.id)
+            .expect("stock 125");
+        let driver = Driver::create(org.id, "Edit Driver", "LIC-E", "000").expect("driver");
+        let mut v = Vehicle::new("MH16 ED 0001", capacity, Unit::Litre);
+        v.add_new_vehicle_to_org(&org).expect("vehicle");
+        v.assign_driver(Some(driver.id)).expect("assign");
+        let mut customer = Customer::create_customer(org.id, "Site", "Ranjangaon").expect("cust");
+        customer
+            .update_location(18.75, 74.24, Some("Ranjangaon"))
+            .expect("cust loc");
+        (
+            org,
+            Godown::get_by_id(godown.id).unwrap().unwrap(),
+            customer,
+        )
+    }
+
+    fn godown_qty(godown_id: Uuid, description: &str) -> i64 {
+        let mut conn = DbConnection::from_env().get_connection().unwrap();
+        conn.exec_first(
+            "SELECT quantity FROM Stock WHERE godown_id = :g AND description = :d",
+            params! { "g" => godown_id.to_string(), "d" => description },
+        )
+        .unwrap()
+        .unwrap_or(0)
+    }
+
+    #[test]
+    fn test_edit_line_items_returns_old_stock_and_draws_the_new() {
+        let _db = TestDb::create();
+        let (org, godown, customer) = edit_ready_org(10_000);
+        let mut order = org
+            .dispatch_stock_to_customer(
+                &customer,
+                &[line("Blocks 100", 60), line("Blocks 125", 10)],
+            )
+            .expect("dispatch");
+        assert_eq!(godown_qty(godown.id, "Blocks 100"), 40);
+
+        // More of one size than is left on the shelf (its own 60 count back),
+        // drop the other size entirely.
+        org.edit_dispatch_line_items(&mut order, &[line("Blocks 100", 90)])
+            .expect("edit");
+        assert_eq!(godown_qty(godown.id, "Blocks 100"), 10);
+        assert_eq!(
+            godown_qty(godown.id, "Blocks 125"),
+            50,
+            "dropped line goes back"
+        );
+        assert_eq!(order.line_items.len(), 1);
+        assert_eq!(order.line_items[0].quantity, 90);
+        assert_eq!(order.line_items[0].volume_in_size, 12);
+        assert_eq!(
+            order.vehicle_registration_number.as_deref(),
+            Some("MH16 ED 0001")
+        );
+        assert_eq!(order.status, DispatchStatus::Pending);
+
+        let saved = DispatchOrder::get_by_id(order.id).unwrap().unwrap();
+        assert_eq!(saved.line_items, order.line_items);
+        assert_eq!(saved.status_history.len(), 1, "no status change recorded");
+    }
+
+    #[test]
+    fn test_edit_line_items_failure_leaves_stock_and_dispatch_untouched() {
+        let _db = TestDb::create();
+        let (org, godown, customer) = edit_ready_org(1_000);
+        let mut order = org
+            .dispatch_stock_to_customer(&customer, &[line("Blocks 100", 50)])
+            .expect("dispatch");
+        let before = order.line_items.clone();
+
+        let err = org
+            .edit_dispatch_line_items(&mut order, &[line("Blocks 100", 101)])
+            .expect_err("only 100 exist");
+        assert!(err.to_string().contains("Available: 100"), "{err}");
+
+        // 70 x 12 L = 840 L fits; 60 x 15 L more (1,740 L) doesn't fit 1,000 L.
+        let err = org
+            .edit_dispatch_line_items(
+                &mut order,
+                &[line("Blocks 100", 70), line("Blocks 125", 60)],
+            )
+            .expect_err("over stock for 125");
+        assert!(err.to_string().contains("Insufficient stock"), "{err}");
+        let err = org
+            .edit_dispatch_line_items(
+                &mut order,
+                &[line("Blocks 100", 70), line("Blocks 125", 20)],
+            )
+            .expect_err("over capacity");
+        assert!(err.to_string().contains("needs capacity 1140"), "{err}");
+
+        assert_eq!(order.line_items, before);
+        assert_eq!(godown_qty(godown.id, "Blocks 100"), 50);
+        assert_eq!(godown_qty(godown.id, "Blocks 125"), 50);
+        assert_eq!(
+            DispatchOrder::get_by_id(order.id)
+                .unwrap()
+                .unwrap()
+                .line_items,
+            before
+        );
+
+        // A stale copy (another request edited it meanwhile) is refused, so
+        // the original 50 can't be credited back a second time.
+        let mut stale = order.clone();
+        org.edit_dispatch_line_items(&mut order, &[line("Blocks 100", 30)])
+            .expect("edit");
+        let err = org
+            .edit_dispatch_line_items(&mut stale, &[line("Blocks 100", 10)])
+            .expect_err("stale lines");
+        assert!(
+            err.to_string().contains("changed by another request"),
+            "{err}"
+        );
+        assert_eq!(godown_qty(godown.id, "Blocks 100"), 70);
+    }
+
+    #[test]
+    fn test_edit_line_items_only_before_loading() {
+        let _db = TestDb::create();
+        let (org, godown, customer) = edit_ready_org(10_000);
+        let mut order = org
+            .dispatch_stock_to_customer(&customer, &[line("Blocks 100", 10)])
+            .expect("dispatch");
+        order
+            .transition_to(DispatchStatus::Confirmed, None, None)
+            .unwrap();
+        org.edit_dispatch_line_items(&mut order, &[line("Blocks 100", 20)])
+            .expect("CONFIRMED is still editable");
+
+        order
+            .transition_to(DispatchStatus::Loaded, None, None)
+            .unwrap();
+        let err = org
+            .edit_dispatch_line_items(&mut order, &[line("Blocks 100", 5)])
+            .expect_err("LOADED is not editable");
+        assert!(
+            err.to_string().contains("before the dispatch is loaded"),
+            "{err}"
+        );
+        assert_eq!(godown_qty(godown.id, "Blocks 100"), 80);
+
+        let other = Organization::create_organization("Other", "x").unwrap();
+        let err = other
+            .edit_dispatch_line_items(&mut order, &[line("Blocks 100", 5)])
+            .expect_err("another org");
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 
     // ── Multi-stop trips ────────────────────────────────────────────────────

@@ -1009,3 +1009,58 @@ async fn test_any_role_can_print_a_challan() {
     let resp = get_challan(&app, dispatch.id, Some(&staff)).await;
     assert_eq!(resp.status().as_u16(), 200);
 }
+
+fn edit_lines_req(dispatch_id: Uuid, auth: &str, qty: i64) -> actix_http::Request {
+    test::TestRequest::put()
+        .uri(&format!("/api/dispatches/{dispatch_id}/line-items"))
+        .insert_header(("Authorization", auth.to_string()))
+        .set_json(&UpdateDispatchLineItemsPayload {
+            line_items: vec![DispatchLineItemPayload {
+                stock_description: "Dispatch Test Goods".to_string(),
+                requested_quantity: qty,
+            }],
+        })
+        .to_request()
+}
+
+#[actix_web::test]
+async fn test_update_dispatch_line_items_replaces_the_lines() {
+    let _db = TestDb::create();
+    let app = test::init_service(App::new().configure(config_routes)).await;
+    // setup_dispatch stocked "Dispatch Test Goods" x100 and dispatched 10 of it.
+    let (_org, dispatch, auth) = setup_dispatch(&app, "Edit Lines Org").await;
+
+    let resp = test::call_service(&app, edit_lines_req(dispatch.id, &auth, 25)).await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: ApiResponse<DispatchOrder> = test::read_body_json(resp).await;
+    let order = body.data.unwrap();
+    assert_eq!(order.total_quantity(), 25);
+    assert_eq!(order.status, DispatchStatus::Pending);
+
+    let resp = test::call_service(&app, edit_lines_req(dispatch.id, &auth, 101)).await;
+    assert_eq!(resp.status().as_u16(), 400, "only 100 exist in all");
+}
+
+#[actix_web::test]
+async fn test_update_dispatch_line_items_rejects_other_orgs_and_loaded_dispatches() {
+    let _db = TestDb::create();
+    let app = test::init_service(App::new().configure(config_routes)).await;
+    let (_org, auth_other) = setup_org(&app, "Edit Lines Other").await;
+    let (dispatch_id, auth) = advance_to_in_transit(&app, "Edit Lines Moving").await;
+
+    let resp = test::call_service(&app, edit_lines_req(dispatch_id, &auth_other, 5)).await;
+    assert!(
+        matches!(resp.status().as_u16(), 403 | 404),
+        "another org can't edit it: {}",
+        resp.status()
+    );
+
+    let resp = test::call_service(&app, edit_lines_req(dispatch_id, &auth, 5)).await;
+    assert_eq!(resp.status().as_u16(), 400);
+    let body: ApiResponse<String> = test::read_body_json(resp).await;
+    assert!(
+        body.message.contains("before the dispatch is loaded"),
+        "{}",
+        body.message
+    );
+}

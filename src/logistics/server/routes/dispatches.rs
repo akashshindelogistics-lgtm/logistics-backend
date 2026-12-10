@@ -31,6 +31,13 @@ pub struct DispatchRequestPayload {
     pub vendor_id: Option<Uuid>,
 }
 
+/// Body for `PUT /api/dispatches/{id}/line-items`: the dispatch's complete
+/// new list of stock lines, replacing the current one.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct UpdateDispatchLineItemsPayload {
+    pub line_items: Vec<DispatchLineItemPayload>,
+}
+
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct UpdateDispatchStatusPayload {
     pub status: DispatchStatus,
@@ -306,6 +313,66 @@ pub async fn update_dispatch_status(
         Err(err) => HttpResponse::BadRequest().json(ApiResponse::<String> {
             success: false,
             message: format!("Status update failed: {}", err),
+            data: None,
+        }),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/dispatches/{id}/line-items",
+    tag = "Dispatch",
+    security(("bearer_auth" = [])),
+    params(("id" = Uuid, Path, description = "Dispatch order UUID")),
+    request_body = UpdateDispatchLineItemsPayload,
+    responses(
+        (status = 200, description = "Line items replaced; the old quantities went back into stock and the new ones were drawn", body = DispatchOrderResponse),
+        (status = 400, description = "Not editable (loaded or later, or a trip stop), not enough stock, or the new load doesn't fit the vehicle", body = EmptyResponse),
+        (status = 403, description = "Forbidden", body = EmptyResponse),
+        (status = 404, description = "Dispatch not found", body = EmptyResponse),
+        (status = 401, description = "Unauthorized", body = EmptyResponse)
+    )
+)]
+#[put("/dispatches/{id}/line-items")]
+pub async fn update_dispatch_line_items(
+    path: web::Path<Uuid>,
+    payload: web::Json<UpdateDispatchLineItemsPayload>,
+    auth: AuthenticatedOrg,
+) -> impl Responder {
+    if let Err(resp) = auth.require_role(&DISPATCH_ROLES) {
+        return resp;
+    }
+    let mut dispatch = match load_owned_dispatch(path.into_inner(), auth.org_id) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let org = Organization {
+        id: auth.org_id,
+        name: String::new(),
+        address: String::new(),
+        vehicles: Vec::new(),
+        godowns: Vec::new(),
+        location: None,
+        gstin: None,
+    };
+    let line_items: Vec<DispatchLineItemInput> = payload
+        .line_items
+        .iter()
+        .map(|li| DispatchLineItemInput {
+            stock_description: li.stock_description.clone(),
+            requested_quantity: li.requested_quantity,
+        })
+        .collect();
+
+    match org.edit_dispatch_line_items(&mut dispatch, &line_items) {
+        Ok(()) => HttpResponse::Ok().json(ApiResponse {
+            success: true,
+            message: "Dispatch line items updated".to_string(),
+            data: Some(dispatch),
+        }),
+        Err(err) => HttpResponse::BadRequest().json(ApiResponse::<String> {
+            success: false,
+            message: format!("Line item update failed: {}", err),
             data: None,
         }),
     }
