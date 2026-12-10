@@ -442,13 +442,25 @@ impl Organization {
         }
 
         let mut tx = conn.start_transaction(TxOpts::default())?;
-        // Lock the row and re-check its status, so a dispatch loaded by
-        // another request meanwhile isn't edited.
+        // Lock the row and re-check its status and lines, so a dispatch loaded
+        // or edited by another request meanwhile isn't edited (or its stock
+        // credited back twice).
         let status: Option<String> = tx.exec_first(
             "SELECT status FROM Dispatches WHERE id = :id FOR UPDATE",
             params! { "id" => dispatch.id.to_string() },
         )?;
-        if status.as_deref() != Some(dispatch.status.as_str()) {
+        let mut saved_lines: Vec<(String, i64)> = tx.exec(
+            "SELECT stock_description, quantity FROM DispatchLineItems WHERE dispatch_id = :id",
+            params! { "id" => dispatch.id.to_string() },
+        )?;
+        saved_lines.sort();
+        let mut loaded_lines: Vec<(String, i64)> = dispatch
+            .line_items
+            .iter()
+            .map(|li| (li.stock_description.clone(), li.quantity))
+            .collect();
+        loaded_lines.sort();
+        if status.as_deref() != Some(dispatch.status.as_str()) || saved_lines != loaded_lines {
             return Err(
                 "The dispatch was changed by another request; reload it and try again".into(),
             );
@@ -2049,6 +2061,20 @@ mod tests {
                 .line_items,
             before
         );
+
+        // A stale copy (another request edited it meanwhile) is refused, so
+        // the original 50 can't be credited back a second time.
+        let mut stale = order.clone();
+        org.edit_dispatch_line_items(&mut order, &[line("Blocks 100", 30)])
+            .expect("edit");
+        let err = org
+            .edit_dispatch_line_items(&mut stale, &[line("Blocks 100", 10)])
+            .expect_err("stale lines");
+        assert!(
+            err.to_string().contains("changed by another request"),
+            "{err}"
+        );
+        assert_eq!(godown_qty(godown.id, "Blocks 100"), 70);
     }
 
     #[test]
