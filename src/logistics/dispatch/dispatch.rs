@@ -590,6 +590,69 @@ pub const PROMISED_DELIVERY_HOURS: f64 = 72.0;
 /// [`PROMISED_DELIVERY_HOURS`].
 pub const AWAITING_VEHICLE_ALERT_HOURS: i64 = 4;
 
+/// Add one line item's quantity back into `godown_id`: bump an existing
+/// `Stock` row, or insert one (with the line item's snapshotted
+/// `volume_in_size` and category) if the godown doesn't hold it yet.
+pub(crate) fn credit_line_item(
+    conn: &mut Transaction<'_>,
+    godown_id: Uuid,
+    item: &DispatchLineItem,
+) -> Result<(), Box<dyn Error>> {
+    let existing: Option<i64> = conn.exec_first(
+        "SELECT 1 FROM Stock WHERE godown_id = :godown_id AND description = :description",
+        params! {
+            "godown_id" => godown_id.to_string(),
+            "description" => &item.stock_description,
+        },
+    )?;
+    if existing.is_some() {
+        conn.exec_drop(
+            "UPDATE Stock SET quantity = quantity + :delta
+             WHERE godown_id = :godown_id AND description = :description",
+            params! {
+                "delta" => item.quantity,
+                "godown_id" => godown_id.to_string(),
+                "description" => &item.stock_description,
+            },
+        )?;
+    } else {
+        conn.exec_drop(
+            "INSERT INTO Stock (volume_in_size, quantity, description, category, reorder_threshold, godown_id)
+             VALUES (:volume_in_size, :quantity, :description, :category, NULL, :godown_id)",
+            params! {
+                "volume_in_size" => item.volume_in_size,
+                "quantity" => item.quantity,
+                "description" => &item.stock_description,
+                "category" => &item.category,
+                "godown_id" => godown_id.to_string(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// One `DispatchLineItems` row per item, for dispatch `dispatch_id`.
+pub(crate) fn insert_line_items(
+    conn: &mut Transaction<'_>,
+    dispatch_id: Uuid,
+    items: &[DispatchLineItem],
+) -> Result<(), Box<dyn Error>> {
+    for item in items {
+        conn.exec_drop(
+            "INSERT INTO DispatchLineItems (dispatch_id, stock_description, quantity, volume_in_size, category)
+             VALUES (:dispatch_id, :stock_description, :quantity, :volume_in_size, :category)",
+            params! {
+                "dispatch_id" => dispatch_id.to_string(),
+                "stock_description" => &item.stock_description,
+                "quantity" => item.quantity,
+                "volume_in_size" => item.volume_in_size,
+                "category" => &item.category,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 impl DispatchOrder {
     /// Total units across every line item — the old single `quantity` field's
     /// closest equivalent, for summaries and display.
@@ -677,19 +740,7 @@ impl DispatchOrder {
             },
         )?;
 
-        for item in &self.line_items {
-            conn.exec_drop(
-                "INSERT INTO DispatchLineItems (dispatch_id, stock_description, quantity, volume_in_size, category)
-                 VALUES (:dispatch_id, :stock_description, :quantity, :volume_in_size, :category)",
-                params! {
-                    "dispatch_id" => self.id.to_string(),
-                    "stock_description" => &item.stock_description,
-                    "quantity" => item.quantity,
-                    "volume_in_size" => item.volume_in_size,
-                    "category" => &item.category,
-                },
-            )?;
-        }
+        insert_line_items(conn, self.id, &self.line_items)?;
 
         conn.exec_drop(
             "INSERT INTO DispatchStatusHistory (dispatch_id, status, changed_at)
@@ -947,36 +998,7 @@ impl DispatchOrder {
         godown_id: Uuid,
     ) -> Result<(), Box<dyn Error>> {
         for item in &self.line_items {
-            let existing: Option<i64> = conn.exec_first(
-                "SELECT 1 FROM Stock WHERE godown_id = :godown_id AND description = :description",
-                params! {
-                    "godown_id" => godown_id.to_string(),
-                    "description" => &item.stock_description,
-                },
-            )?;
-            if existing.is_some() {
-                conn.exec_drop(
-                    "UPDATE Stock SET quantity = quantity + :delta
-                     WHERE godown_id = :godown_id AND description = :description",
-                    params! {
-                        "delta" => item.quantity,
-                        "godown_id" => godown_id.to_string(),
-                        "description" => &item.stock_description,
-                    },
-                )?;
-            } else {
-                conn.exec_drop(
-                    "INSERT INTO Stock (volume_in_size, quantity, description, category, reorder_threshold, godown_id)
-                     VALUES (:volume_in_size, :quantity, :description, :category, NULL, :godown_id)",
-                    params! {
-                        "volume_in_size" => item.volume_in_size,
-                        "quantity" => item.quantity,
-                        "description" => &item.stock_description,
-                        "category" => &item.category,
-                        "godown_id" => godown_id.to_string(),
-                    },
-                )?;
-            }
+            credit_line_item(conn, godown_id, item)?;
         }
         Ok(())
     }
