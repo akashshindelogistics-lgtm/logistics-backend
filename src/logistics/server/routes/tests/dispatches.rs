@@ -1410,10 +1410,6 @@ async fn test_update_dispatch_line_items_rejects_other_orgs_and_loaded_dispatche
         body.message
     );
 }
-        "{}",
-        body.message
-    );
-}
 
 #[actix_web::test]
 async fn test_dispatch_rejects_chosen_vehicle_when_customer_has_no_location() {
@@ -1452,6 +1448,18 @@ async fn test_dispatch_with_blank_vehicle_auto_selects() {
     assert_eq!(
         body.data.unwrap().vehicle_registration_number.as_deref(),
         Some("BL-A")
+    );
+
+    // Blank is "unset" for a hired dispatch too: the request gets past the
+    // "cannot be set" check and is refused only for its missing vendor.
+    let mut hired = fleet_dispatch(customer, 1, Some(""));
+    hired.vehicle_source = VehicleSource::Hired;
+    let (status, body) = post_fleet_dispatch(&app, org.id, &auth, &hired).await;
+    assert_eq!(status, 400);
+    assert!(
+        body.message.contains("vendor_id is required"),
+        "{}",
+        body.message
     );
 }
 
@@ -1505,6 +1513,15 @@ async fn test_vehicle_preview_measures_a_vehicle_without_a_fix_from_the_org() {
         preview.suggested.distance_km < 1.0,
         "{}",
         preview.suggested.distance_km
+    );
+
+    // Auto-selection measures the same way, so it takes the same vehicle.
+    let (status, body) =
+        post_fleet_dispatch(&app, org.id, &auth, &fleet_dispatch(customer, 1, None)).await;
+    assert_eq!(status, 200, "{}", body.message);
+    assert_eq!(
+        body.data.unwrap().vehicle_registration_number.as_deref(),
+        Some("OL-NOFIX")
     );
 }
 

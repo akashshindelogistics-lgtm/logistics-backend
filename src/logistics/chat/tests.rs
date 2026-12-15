@@ -970,6 +970,11 @@ async fn a_named_vehicle_that_is_busy_fails_instead_of_using_another_truck() {
         .unwrap();
     let card = only_proposal(id);
     assert_eq!(card.status, ProposalStatus::Failed);
+    let message = card.result_message.unwrap();
+    assert!(
+        message.contains("already on an active dispatch"),
+        "{message}"
+    );
     let (_, list) = api(&caller, "GET", "/api/dispatches", None).await;
     assert_eq!(
         list["data"].as_array().unwrap().len(),
