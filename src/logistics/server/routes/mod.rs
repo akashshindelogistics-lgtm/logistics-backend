@@ -217,6 +217,7 @@ impl Modify for SecurityAddon {
         dispatch_stock,
         preview_dispatch_vehicle,
         update_dispatch_status,
+        update_dispatch_line_items,
         dispatch_challan_pdf,
         update_dispatch_eway_bill,
         get_sample_data_status,
@@ -283,7 +284,7 @@ impl Modify for SecurityAddon {
             HiredTransport, VendorSpend, HireMargin,
             VehicleDocumentPayload, VehicleMaintenancePayload, RecordMileagePayload,
             TransferStockPayload,
-            UpdateDispatchStatusPayload, ProofOfDeliveryPayload, InvoicePayload,
+            UpdateDispatchStatusPayload, UpdateDispatchLineItemsPayload, ProofOfDeliveryPayload, InvoicePayload,
             Organization, Vehicle, Unit, VehicleType, Location, Stock, Godown, StockTransfer, Customer, Driver,
             VehicleDocument, ComplianceDocType, ComplianceStatus,
             VehicleMaintenance, MaintenanceStatus, VehicleMaintenanceResponse, VehicleMaintenanceListResponse,
@@ -480,6 +481,7 @@ pub fn config_api_routes(cfg: &mut web::ServiceConfig) {
             .service(dispatch_stock)
             .service(preview_dispatch_vehicle)
             .service(update_dispatch_status)
+            .service(update_dispatch_line_items)
             .service(dispatch_challan_pdf)
             .service(update_dispatch_eway_bill)
             .service(get_sample_data_status)

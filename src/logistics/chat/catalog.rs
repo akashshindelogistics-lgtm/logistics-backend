@@ -95,6 +95,7 @@ pub const EXPOSED: &[&str] = &[
     "unpair_driver_device",
     "update_customer_location",
     "update_dispatch_status",
+    "update_dispatch_line_items",
     "update_customer_gstin",
     "update_dispatch_eway_bill",
     "update_driver",

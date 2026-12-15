@@ -66,7 +66,7 @@ jobs:
               '/api/godowns/{gid}/location', '/api/godowns/{gid}/stock',
               '/api/godowns/{gid}/stock/{desc}', '/api/godowns/{gid}/transfer',
               '/api/orgs/{id}/stock-transfers', '/api/orgs/{id}/dispatch',
-              '/api/dispatches/{id}/status', '/api/vehicles/{reg}/location',
+              '/api/dispatches/{id}/status', '/api/dispatches/{id}/line-items', '/api/vehicles/{reg}/location',
               '/api/track/{tracker_key}', '/api/vehicles/{reg}/tracker-key/rotate',
               '/api/public/track/{token}',
               '/api/vehicles/{reg}', '/api/vehicles/{reg}/driver',
