@@ -362,14 +362,16 @@ impl Organization {
             .and_then(|reg| Notification::driver_phone_for_vehicle(reg, self.id));
 
         // All or nothing: a crash can't leave stock drawn down without a
-        // dispatch, or a dispatch without its notifications. READ COMMITTED so
-        // `claim_vehicle`'s re-check sees dispatches committed while it waited
-        // for the vehicle lock without a locking read, which at REPEATABLE
-        // READ would gap-lock all of `Dispatches` (no index on the vehicle)
-        // and deadlock with hired and multi-stop dispatches.
-        let mut tx = conn.start_transaction(
-            TxOpts::default().set_isolation_level(Some(IsolationLevel::ReadCommitted)),
-        )?;
+        // dispatch, or a dispatch without its notifications.
+        //
+        // Keep the default REPEATABLE READ: there the first `UPDATE Stock`
+        // locks every stock row of the godown, so dispatches from one godown
+        // queue up. READ COMMITTED would lock only the matching row, one line
+        // at a time in the caller's order, and two dispatches could deadlock.
+        //
+        // `claim_vehicle` must stay the first statement: no plain read may run
+        // before its vehicle lock (see there).
+        let mut tx = conn.start_transaction(TxOpts::default())?;
         if let Some(reg) = vehicle_reg.as_deref() {
             self.claim_vehicle(&mut tx, reg)?;
         }
@@ -1136,8 +1138,10 @@ impl Organization {
     /// so two dispatches picking the same vehicle could otherwise both pass it;
     /// the second now waits for the first to commit and is then refused.
     ///
-    /// `tx` must be READ COMMITTED: the `Dispatches` re-check is a plain read,
-    /// and only the Vehicle row lock serializes claims.
+    /// Call this before any plain read in `tx`. At REPEATABLE READ the first
+    /// plain read fixes the snapshot for the whole transaction (a locking read
+    /// doesn't), so an earlier one would hide the dispatch a competing claimer
+    /// committed while this one waited, and both would get the vehicle.
     fn claim_vehicle(
         &self,
         tx: &mut mysql::Transaction<'_>,
@@ -1148,8 +1152,9 @@ impl Organization {
              WHERE org_id = :org_id AND registration_number = :reg FOR UPDATE",
             params! { "org_id" => self.id.to_string(), "reg" => reg },
         )?;
-        // At READ COMMITTED a plain read sees what a competing claimer
-        // committed before releasing the Vehicle lock, and locks nothing.
+        // Deliberately not `FOR UPDATE`: `Dispatches` has no index on the
+        // vehicle, so that would lock the whole table and deadlock with hired
+        // and multi-stop dispatches, which lock `Stock` first.
         let open: Option<i64> = tx.exec_first(
             "SELECT 1 FROM Dispatches
              WHERE vehicle_registration_number = :reg

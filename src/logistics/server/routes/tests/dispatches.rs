@@ -1635,3 +1635,75 @@ async fn test_simultaneous_own_fleet_and_hired_dispatches_both_succeed() {
         );
     }
 }
+
+/// Two dispatches drawing the same two items from one godown, listed in
+/// opposite order, must both go through. When each line locked only its own
+/// `Stock` row (READ COMMITTED), each could hold the row the other needed next
+/// and deadlock (MySQL error 1213).
+#[actix_web::test]
+async fn test_simultaneous_dispatches_with_lines_in_opposite_order_both_succeed() {
+    use crate::logistics::db::connection::set_test_db_override;
+    use crate::logistics::dispatch::dispatch::DispatchLineItemInput;
+    use std::sync::{Arc, Barrier};
+
+    // The deadlock needs the two to interleave, so try several times. Each
+    // round puts two more vehicles on the road.
+    const ROUNDS: usize = 8;
+    let db = TestDb::create();
+    let app = test::init_service(App::new().configure(config_routes)).await;
+    let regs: Vec<String> = (0..ROUNDS * 2).map(|i| format!("OO-{i}")).collect();
+    let vehicles: Vec<(&str, i64, bool)> = regs.iter().map(|r| (r.as_str(), 1000, true)).collect();
+    let (org, auth, customer) = setup_fleet(&app, "Opposite Order", &vehicles).await;
+    let godown = Godown::list_by_org(org.id).unwrap().remove(0);
+    let req = test::TestRequest::post()
+        .uri(&format!("/api/godowns/{}/stock", godown.id))
+        .insert_header(("Authorization", auth.clone()))
+        .set_json(&CreateStockPayload {
+            volume_in_size: 1,
+            quantity: 100,
+            description: "Other Goods".to_string(),
+            category: "General".to_string(),
+            reorder_threshold: None,
+        })
+        .to_request();
+    assert!(test::call_service(&app, req).await.status().is_success());
+    let org = Organization::get_by_id(org.id).unwrap().unwrap();
+    let customer = Customer::get_by_id(customer).unwrap().unwrap();
+
+    for (round, pair) in regs.chunks(2).enumerate() {
+        let barrier = Arc::new(Barrier::new(2));
+        let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = [
+                (&pair[0], ["Fleet Goods", "Other Goods"]),
+                (&pair[1], ["Other Goods", "Fleet Goods"]),
+            ]
+            .into_iter()
+            .map(|(reg, items)| {
+                let barrier = barrier.clone();
+                let (org, customer) = (&org, &customer);
+                let name = db.name().to_string();
+                s.spawn(move || {
+                    let line_items = items.map(|item| DispatchLineItemInput {
+                        stock_description: item.to_string(),
+                        requested_quantity: 1,
+                    });
+                    set_test_db_override(Some(name));
+                    barrier.wait();
+                    let result = org.dispatch_stock_on_vehicle(customer, &line_items, reg);
+                    set_test_db_override(None);
+                    result.map(|_| ()).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            results.iter().all(Result::is_ok),
+            "round {round}: {results:?}"
+        );
+    }
+
+    let godown = Godown::list_by_org(org.id).unwrap().remove(0);
+    let left: Vec<i64> = godown.stock.iter().map(|s| s.quantity).collect();
+    assert_eq!(left, vec![100 - 2 * ROUNDS as i64; 2]);
+}
