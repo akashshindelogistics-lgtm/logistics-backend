@@ -1151,6 +1151,26 @@ async fn test_dispatch_with_chosen_vehicle_uses_it() {
 }
 
 #[actix_web::test]
+async fn test_dispatch_chosen_vehicle_matches_case_and_whitespace_insensitively() {
+    let _db = TestDb::create();
+    let app = test::init_service(App::new().configure(config_routes)).await;
+    let (org, auth, customer) =
+        setup_fleet(&app, "Override Case", &[("MH12AB1234", 1000, true)]).await;
+    let (status, body) = post_fleet_dispatch(
+        &app,
+        org.id,
+        &auth,
+        &fleet_dispatch(customer, 1, Some("  mh12ab1234 ")),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", body.message);
+    assert_eq!(
+        body.data.unwrap().vehicle_registration_number.as_deref(),
+        Some("MH12AB1234")
+    );
+}
+
+#[actix_web::test]
 async fn test_dispatch_without_vehicle_still_auto_selects() {
     let _db = TestDb::create();
     let app = test::init_service(App::new().configure(config_routes)).await;
@@ -1389,4 +1409,212 @@ async fn test_update_dispatch_line_items_rejects_other_orgs_and_loaded_dispatche
         "{}",
         body.message
     );
+}
+        "{}",
+        body.message
+    );
+}
+
+#[actix_web::test]
+async fn test_dispatch_rejects_chosen_vehicle_when_customer_has_no_location() {
+    let _db = TestDb::create();
+    let app = test::init_service(App::new().configure(config_routes)).await;
+    let (org, auth, _) = setup_fleet(&app, "Override NoLoc", &[("NL-A", 1000, true)]).await;
+    let unlocated = create_customer_via_api(&app, org.id, &auth, "Nowhere").await;
+    let (status, body) = post_fleet_dispatch(
+        &app,
+        org.id,
+        &auth,
+        &fleet_dispatch(unlocated.id, 1, Some("NL-A")),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(
+        body.message.contains("location is not set"),
+        "{}",
+        body.message
+    );
+}
+
+#[actix_web::test]
+async fn test_dispatch_with_blank_vehicle_auto_selects() {
+    let _db = TestDb::create();
+    let app = test::init_service(App::new().configure(config_routes)).await;
+    let (org, auth, customer) = setup_fleet(&app, "Override Blank", &[("BL-A", 1000, true)]).await;
+    let (status, body) = post_fleet_dispatch(
+        &app,
+        org.id,
+        &auth,
+        &fleet_dispatch(customer, 1, Some("  ")),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", body.message);
+    assert_eq!(
+        body.data.unwrap().vehicle_registration_number.as_deref(),
+        Some("BL-A")
+    );
+}
+
+#[actix_web::test]
+async fn test_vehicle_preview_measures_a_vehicle_without_a_fix_from_the_org() {
+    let _db = TestDb::create();
+    let app = test::init_service(App::new().configure(config_routes)).await;
+    // The customer from setup_fleet is in Mumbai (19.07, 72.87).
+    let (org, auth, customer) = setup_fleet(
+        &app,
+        "Preview OrgLoc",
+        &[("OL-NOFIX", 1000, true), ("OL-DELHI", 1000, true)],
+    )
+    .await;
+    let put_location = |uri: String, latitude: f64, longitude: f64| {
+        test::TestRequest::put()
+            .uri(&uri)
+            .insert_header(("Authorization", auth.clone()))
+            .set_json(&LocationPayload {
+                latitude,
+                longitude,
+                address: None,
+            })
+            .to_request()
+    };
+    let req = put_location(format!("/api/orgs/{}/location", org.id), 19.07, 72.87);
+    assert_eq!(test::call_service(&app, req).await.status().as_u16(), 200);
+    let req = put_location("/api/vehicles/OL-DELHI/location".to_string(), 28.61, 77.21);
+    assert_eq!(test::call_service(&app, req).await.status().as_u16(), 200);
+
+    let req = test::TestRequest::post()
+        .uri(&format!("/api/orgs/{}/dispatch/vehicle-preview", org.id))
+        .insert_header(("Authorization", auth.clone()))
+        .set_json(&VehiclePreviewPayload {
+            customer_id: customer,
+            line_items: vec![DispatchLineItemPayload {
+                stock_description: "Fleet Goods".to_string(),
+                requested_quantity: 1,
+            }],
+        })
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let preview = test::read_body_json::<ApiResponse<VehiclePreview>, _>(resp)
+        .await
+        .data
+        .unwrap();
+    // Parked at the org, next to the customer, not at 0°N 0°E.
+    assert_eq!(preview.suggested.registration_number, "OL-NOFIX");
+    assert!(
+        preview.suggested.distance_km < 1.0,
+        "{}",
+        preview.suggested.distance_km
+    );
+}
+
+#[actix_web::test]
+async fn test_two_simultaneous_dispatches_on_one_vehicle_only_one_succeeds() {
+    use crate::logistics::db::connection::set_test_db_override;
+    use crate::logistics::dispatch::dispatch::DispatchLineItemInput;
+    use std::sync::{Arc, Barrier};
+
+    let db = TestDb::create();
+    let app = test::init_service(App::new().configure(config_routes)).await;
+    let (org, _, customer) = setup_fleet(&app, "Override Race", &[("RC-A", 1000, true)]).await;
+    let org = Organization::get_by_id(org.id).unwrap().unwrap();
+    let customer = Customer::get_by_id(customer).unwrap().unwrap();
+    let line_items = vec![DispatchLineItemInput {
+        stock_description: "Fleet Goods".to_string(),
+        requested_quantity: 1,
+    }];
+
+    let barrier = Arc::new(Barrier::new(2));
+    let results: Vec<bool> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let (org, customer, line_items) = (&org, &customer, &line_items);
+                let name = db.name().to_string();
+                s.spawn(move || {
+                    set_test_db_override(Some(name));
+                    barrier.wait();
+                    let ok = org
+                        .dispatch_stock_on_vehicle(customer, line_items, "RC-A")
+                        .is_ok();
+                    set_test_db_override(None);
+                    ok
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(results.iter().filter(|ok| **ok).count(), 1, "{results:?}");
+}
+
+/// An own-fleet dispatch and a hired one drawing from the same godown at the
+/// same time must both go through. The own-fleet claim used to lock every
+/// `Dispatches` row before drawing stock, while the hired path draws stock
+/// and then inserts, so the two could deadlock (MySQL error 1213).
+#[actix_web::test]
+async fn test_simultaneous_own_fleet_and_hired_dispatches_both_succeed() {
+    use crate::logistics::db::connection::set_test_db_override;
+    use crate::logistics::dispatch::dispatch::DispatchLineItemInput;
+    use std::sync::{Arc, Barrier};
+
+    const ROUNDS: usize = 4;
+    let db = TestDb::create();
+    let app = test::init_service(App::new().configure(config_routes)).await;
+    let (org, auth, customer) = setup_fleet(
+        &app,
+        "Mixed Race",
+        &[
+            ("MX-A", 1000, true),
+            ("MX-B", 1000, true),
+            ("MX-C", 1000, true),
+            ("MX-D", 1000, true),
+        ],
+    )
+    .await;
+    let req = test::TestRequest::post()
+        .uri(&format!("/api/orgs/{}/vendors", org.id))
+        .insert_header(("Authorization", auth.clone()))
+        .set_json(vendor_payload("Mixed Race Vendor"))
+        .to_request();
+    let vendor: ApiResponse<VehicleVendor> =
+        test::read_body_json(test::call_service(&app, req).await).await;
+    let vendor_id = vendor.data.expect("vendor").id;
+    let org = Organization::get_by_id(org.id).unwrap().unwrap();
+    let customer = Customer::get_by_id(customer).unwrap().unwrap();
+    let line_items = vec![DispatchLineItemInput {
+        stock_description: "Fleet Goods".to_string(),
+        requested_quantity: 1,
+    }];
+
+    // Each round puts one more own vehicle on the road, so there are as many
+    // vehicles as rounds.
+    for round in 0..ROUNDS {
+        let barrier = Arc::new(Barrier::new(2));
+        let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = [false, true]
+                .into_iter()
+                .map(|hired| {
+                    let barrier = barrier.clone();
+                    let (org, customer, line_items) = (&org, &customer, &line_items);
+                    let name = db.name().to_string();
+                    s.spawn(move || {
+                        set_test_db_override(Some(name));
+                        barrier.wait();
+                        let result = if hired {
+                            org.dispatch_stock_on_hired_vehicle(customer, line_items, vendor_id)
+                        } else {
+                            org.dispatch_stock_to_customer(customer, line_items)
+                        };
+                        set_test_db_override(None);
+                        result.map(|_| ()).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            results.iter().all(Result::is_ok),
+            "round {round}: {results:?}"
+        );
+    }
 }
